@@ -174,7 +174,7 @@ class SelfTest:
                 # 3 soatda bir o'tadi — bitta chek shundan tez-tez
                 # urinilmaydi, MoySklad bezovta bo'lmaydi.
                 try:
-                    n = sender.requeue_stuck()
+                    n = sender.requeue_stuck(auto=True)
                 except Exception as e:  # sinov natijasiga ta'sir qilmasin
                     n = 0
                     logger.warning("Tiqilganlarni qaytarib bo'lmadi: %s", e)

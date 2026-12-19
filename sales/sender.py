@@ -26,7 +26,7 @@ from moysklad.client import MoySkladClient
 from config.work_locks import work_lock
 
 from .models import Sale
-from .writer import SaleWriter, SumMismatch, WriteError
+from .writer import REVIEW_PREFIX, ReturnMismatch, SaleWriter, SumMismatch, WriteError
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,11 @@ def _send_locked(writer: SaleWriter, sale: Sale) -> tuple[str, str]:
         # bermaydi — odam ko'rishi kerak.
         mark_stuck(sale, str(e))
         return "stuck", str(e)
+    except ReturnMismatch as e:
+        # Qaytarish asl Отгрузка'ga mos emas (MoySklad 3007). Har soat qayta
+        # urinish natijani o'zgartirmaydi — darhol to'xtatamiz.
+        mark_stuck(sale, str(e))
+        return "stuck", str(e)
     except WriteError as e:
         mark_failed(sale, str(e))
         return "failed", str(e)
@@ -153,8 +158,17 @@ def requeue_one(sale_id: int) -> bool:
     )
 
 
-def requeue_stuck() -> int:
-    """Tiqilgan cheklarni navbatga qaytaradi. Qaytaradi: nechta."""
-    return Sale.objects.filter(sync_status=Sale.STUCK).update(
+def requeue_stuck(auto: bool = False) -> int:
+    """Tiqilgan cheklarni navbatga qaytaradi. Qaytaradi: nechta.
+
+    `auto=True` — sinov o'tganda o'zi chaqiriladi: «Menejer tekshirsin»
+    belgili cheklar (masalan, asl Отгрузка'ga mos kelmagan qaytarish)
+    qaytarilmaydi, chunki MoySklad ularni baribir rad etadi. Panel tugmasi
+    va chek sahifasidagi «Hozir yuborish» ularni ham qaytaradi.
+    """
+    rows = Sale.objects.filter(sync_status=Sale.STUCK)
+    if auto:
+        rows = rows.exclude(sync_error__startswith=REVIEW_PREFIX)
+    return rows.update(
         sync_status=Sale.NEW, sync_attempts=0, next_attempt_at=None,
     )

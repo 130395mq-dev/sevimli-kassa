@@ -99,6 +99,39 @@ class SumMismatch(WriteError):
     """MoySklad hisoblagan summa bizniki bilan teng emas — odam ko'rishi kerak."""
 
 
+#: Bunday xatoli chek avtomatik qayta yuborilmaydi (sinov o'tganda ham).
+#: Belgi `sync_error` boshida turadi — yangi maydon/migratsiya kerak emas.
+REVIEW_PREFIX = "Menejer tekshirsin:"
+
+
+class ReturnMismatch(WriteError):
+    """Qaytarish asl Отгрузка'ga mos kelmadi (MoySklad 412, kod 3007).
+
+    Masalan, tovar MoySklad'da avvalroq qaytarilgan yoki Отгрузка keyin
+    tahrirlangan. Qayta urinish natijani o'zgartirmaydi — har soat bir xil
+    xato bilan MoySklad'ni bezovta qilmaslik uchun chek darhol to'xtatiladi
+    va odam ko'radi (2026-12-19, «Qaytarish #2», LACTEL sut).
+    """
+
+
+def _is_return_mismatch(e: BaseException | None) -> bool:
+    """MoySklad: «позиция ... не соответствует какой-либо позиции продажи»."""
+    if not isinstance(e, MoySkladError) or e.status != 412:
+        return False
+    if 3007 not in (e.codes or []):
+        return False
+    return "соответствует" in str(e)
+
+
+def _href_id(ref: dict | None) -> str:
+    href = ((ref or {}).get("meta") or {}).get("href") or ""
+    return href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+def _qty(value) -> Decimal:
+    return Decimal(str(value or 0)).normalize()
+
+
 def position_price(amount: int, quantity: Decimal) -> float:
     """Keep fractional tiyin: rounding the unit price changes the line total.
 
@@ -388,7 +421,12 @@ class SaleWriter:
             }
 
         payload = self._salesreturn_payload(sale)
-        doc = self._ensure("salesreturn", sale.local_uuid, payload)
+        try:
+            doc = self._ensure("salesreturn", sale.local_uuid, payload)
+        except WriteError as e:
+            if _is_return_mismatch(e.__cause__):
+                raise ReturnMismatch(self._return_mismatch_text(sale, e.__cause__)) from e
+            raise
         if self.dry_run:
             return doc
 
@@ -406,6 +444,70 @@ class SaleWriter:
             payload["demand"] = meta("demand", sale.origin.ms_demand_id)
 
         return payload
+
+    def _return_mismatch_text(self, sale: Sale, error: MoySkladError) -> str:
+        """Asl Отгрузка'ni o'qib (faqat o'qish), nima mos emasligini yozadi.
+
+        Bu tekshiruv faqat MoySklad rad etgandan keyin ishlaydi — oddiy
+        qaytarishlarga qo'shimcha so'rov qo'shilmaydi.
+        """
+        head = f"{REVIEW_PREFIX} qaytarish asl savdoga mos emas, avtomatik qayta yuborish to'xtatildi."
+        try:
+            details = self._diagnose_return(sale)
+        except Exception as e:  # noqa: BLE001 — tashxis yiqilsa ham chek to'xtasin
+            logger.warning("Qaytarish tashxisi o'qilmadi: %s", e)
+            details = []
+        if not details:
+            details = [f"MoySklad javobi: {str(error)[:300]}"]
+        return " ".join([head, *details])
+
+    def _diagnose_return(self, sale: Sale) -> list[str]:
+        origin = sale.origin if sale.origin_id else None
+        if origin is None or not origin.ms_demand_id:
+            return []
+        demand_id = str(origin.ms_demand_id)
+        demand = self.client.get(f"entity/demand/{demand_id}") or {}
+        rows = (self.client.get(f"entity/demand/{demand_id}/positions", limit=1000) or {}).get("rows") or []
+        sold: dict[str, Decimal] = {}
+        for row in rows:
+            key = _href_id(row.get("assortment"))
+            sold[key] = sold.get(key, Decimal(0)) + _qty(row.get("quantity"))
+
+        returned: dict[str, Decimal] = {}
+        others = []
+        for ref in demand.get("returns") or []:
+            rid = _href_id(ref)
+            if not rid:
+                continue
+            doc = self.client.get(f"entity/salesreturn/{rid}") or {}
+            if str(doc.get("syncId") or "") == str(sale.local_uuid):
+                continue  # o'zimiz (bo'lishi mumkin emas, lekin sanamaymiz)
+            others.append(doc.get("name") or rid[:8])
+            prow = (self.client.get(f"entity/salesreturn/{rid}/positions", limit=1000) or {}).get("rows") or []
+            for row in prow:
+                key = _href_id(row.get("assortment"))
+                returned[key] = returned.get(key, Decimal(0)) + _qty(row.get("quantity"))
+
+        name = demand.get("name") or (origin.receipt_number or f"#{origin.number}")
+        out = [f"Asl Отгрузка: {name}."]
+        for item in sale.items.all():
+            key = str(item.ms_product_id or "")
+            qty = _qty(item.quantity)
+            if key not in sold:
+                out.append(f"«{item.name}» asl Отгрузка'da yo'q (hujjat keyin tahrirlangan bo'lishi mumkin).")
+                continue
+            left = sold[key] - returned.get(key, Decimal(0))
+            if left < qty:
+                out.append(
+                    f"«{item.name}»: sotilgan {sold[key]}, MoySklad'da avval qaytarilgan "
+                    f"{returned.get(key, Decimal(0))}, qolgani {max(left, Decimal(0))}, "
+                    f"endi {qty} qaytarilmoqchi."
+                )
+        if others:
+            out.append("Shu Отгрузка'ga bog'langan qaytarishlar: " + ", ".join(others[:5]) + ".")
+        if len(out) == 1:
+            out.append("Tovar va miqdor yetarli ko'rinadi; narx farq qilishi mumkin.")
+        return out
 
     def _write_refund(self, sale: Sale, payment: Payment, doc: dict) -> None:
         """Pulni qaytaradi: naqd → cashout, karta → paymentout."""
