@@ -777,3 +777,141 @@ class TestNameOnRealSaleTest(TestCase):
         b.refresh_from_db()
         self.assertEqual(b.receipt_number, "1176")
         self.assertEqual(client.puts, [("entity/demand/aaaaaaaa-0000-0000-0000-000000000021", {"name": "1176"})])
+
+
+# ---------------------------------------------------------------------------
+# Qaytarish asl Отгрузка'ga mos kelmasa (MoySklad 412, kod 3007) — 2026-12-19
+# ---------------------------------------------------------------------------
+
+DEMAND_ID = "99999999-9999-9999-9999-999999999999"
+MILK_ID = "00000000-0000-0000-0000-000000000101"
+OTHER_RETURN_ID = "77777777-7777-7777-7777-777777777777"
+
+
+def _ref(entity, ms_id):
+    from moysklad.client import BASE_URL
+    return {"meta": {"href": f"{BASE_URL}/entity/{entity}/{ms_id}", "type": entity}}
+
+
+class MismatchClient(FakeClient):
+    """MoySklad Возврат'ni 3007 bilan rad etadi; asl Отгрузка'ni o'qish mumkin."""
+
+    def __init__(self, *, sold=None, returned=None, code=3007, **kw):
+        super().__init__(**kw)
+        self.sold = {MILK_ID: 1} if sold is None else sold
+        self.returned = returned or {}
+        self.code = code
+
+    def get(self, path, **params):
+        if path == f"entity/demand/{DEMAND_ID}":
+            self.gets.append((path, params))
+            returns = [_ref("salesreturn", OTHER_RETURN_ID)] if self.returned else []
+            return {"id": DEMAND_ID, "name": "277001", "returns": returns}
+        if path == f"entity/demand/{DEMAND_ID}/positions":
+            self.gets.append((path, params))
+            return {"rows": [{"assortment": _ref("product", k), "quantity": q}
+                             for k, q in self.sold.items()]}
+        if path == f"entity/salesreturn/{OTHER_RETURN_ID}":
+            self.gets.append((path, params))
+            return {"id": OTHER_RETURN_ID, "name": "1450", "syncId": "aaaa"}
+        if path == f"entity/salesreturn/{OTHER_RETURN_ID}/positions":
+            self.gets.append((path, params))
+            return {"rows": [{"assortment": _ref("product", k), "quantity": q}
+                             for k, q in self.returned.items()]}
+        return super().get(path, **params)
+
+    def post(self, path, payload):
+        if path == "entity/salesreturn":
+            from moysklad.client import MoySkladError
+            self.posts.append((path, payload))
+            raise MoySkladError(412, [{
+                "code": self.code,
+                "error": "Ошибка валидации сохраняемого объекта: 'Ошибка при сохранении "
+                         "возврата покупателя: позиция молоко не соответствует какой-либо "
+                         "позиции продажи'",
+            }])
+        return super().post(path, payload)
+
+
+class ReturnMismatchTest(TestCase):
+    """Asl savdoga mos kelmagan qaytarish darhol to'xtaydi va sababi yoziladi."""
+
+    setUp = ReturnTest.setUp
+    make_sale = ReturnTest.make_sale
+
+    def make_return(self):
+        origin = self.make_sale(kind=Sale.SALE, number=1, ms_demand_id=DEMAND_ID)
+        ret = self.make_sale(kind=Sale.RETURN, number=2, origin=origin)
+        Payment.objects.create(sale=ret, method=self.cash, amount=50_000_00)
+        return ret
+
+    def test_avval_qaytarilgan_tovar_aniq_yoziladi(self):
+        from .writer import REVIEW_PREFIX, ReturnMismatch
+        ret = self.make_return()
+        client = MismatchClient(returned={MILK_ID: 1})
+        with self.assertRaises(ReturnMismatch) as cm:
+            SaleWriter(client).send(ret)
+        text = str(cm.exception)
+        self.assertTrue(text.startswith(REVIEW_PREFIX))
+        self.assertIn("277001", text)
+        self.assertIn("avval qaytarilgan 1", text)
+        self.assertIn("1450", text)
+        # Pul hujjati yozilmaydi, MoySklad'ga hech narsa o'zgartirilmaydi
+        self.assertEqual(client.posted("cashout"), [])
+        self.assertEqual(client.puts, [])
+
+    def test_otgruzkada_yoq_tovar(self):
+        from .writer import ReturnMismatch
+        ret = self.make_return()
+        client = MismatchClient(sold={"00000000-0000-0000-0000-000000000999": 1})
+        with self.assertRaises(ReturnMismatch) as cm:
+            SaleWriter(client).send(ret)
+        self.assertIn("asl Отгрузка'da yo'q", str(cm.exception))
+
+    def test_boshqa_412_oddiy_xato_bolib_qoladi(self):
+        from .writer import ReturnMismatch
+        ret = self.make_return()
+        client = MismatchClient(code=3000)
+        with self.assertRaises(WriteError) as cm:
+            SaleWriter(client).send(ret)
+        self.assertNotIsInstance(cm.exception, ReturnMismatch)
+
+    def test_tashxis_yiqilsa_ham_toxtaydi(self):
+        from .writer import REVIEW_PREFIX, ReturnMismatch
+
+        class Broken(MismatchClient):
+            def get(self, path, **params):
+                if path.startswith("entity/demand/"):
+                    raise RuntimeError("tarmoq")
+                return super().get(path, **params)
+
+        ret = self.make_return()
+        with self.assertRaises(ReturnMismatch) as cm:
+            SaleWriter(Broken()).send(ret)
+        self.assertTrue(str(cm.exception).startswith(REVIEW_PREFIX))
+        self.assertIn("MoySklad javobi", str(cm.exception))
+
+    def test_navbat_darhol_stuck_va_sinov_qaytarmaydi(self):
+        from . import sender
+        ret = self.make_return()
+        status, _ = sender.send_one(SaleWriter(MismatchClient(returned={MILK_ID: 1})), ret)
+        ret.refresh_from_db()
+        self.assertEqual(status, "stuck")
+        self.assertEqual(ret.sync_status, Sale.STUCK)
+        self.assertEqual(ret.sync_attempts, 1)
+
+        # Sinov o'tganda o'zi qaytarmaydi
+        self.assertEqual(sender.requeue_stuck(auto=True), 0)
+        ret.refresh_from_db()
+        self.assertEqual(ret.sync_status, Sale.STUCK)
+
+        # Panel tugmasi esa qaytaradi
+        self.assertEqual(sender.requeue_stuck(), 1)
+        ret.refresh_from_db()
+        self.assertEqual(ret.sync_status, Sale.NEW)
+
+    def test_oddiy_tiqilgan_chek_sinovda_qaytadi(self):
+        from . import sender
+        sale = self.make_sale(kind=Sale.SALE, number=5)
+        Sale.objects.filter(pk=sale.pk).update(sync_status=Sale.STUCK, sync_error="MoySklad 412: price")
+        self.assertEqual(sender.requeue_stuck(auto=True), 1)
