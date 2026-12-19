@@ -915,3 +915,149 @@ class ReturnMismatchTest(TestCase):
         sale = self.make_sale(kind=Sale.SALE, number=5)
         Sale.objects.filter(pk=sale.pk).update(sync_status=Sale.STUCK, sync_error="MoySklad 412: price")
         self.assertEqual(sender.requeue_stuck(auto=True), 1)
+
+
+
+# ---------------------------------------------------------------------------
+# Bog'langan qaytarish asl Отгрузка narxi bilan yoziladi — 2026-12-19
+# ---------------------------------------------------------------------------
+
+
+class OriginPriceClient(FakeClient):
+    """Asl Отгрузка qatorlari o'qiladi; Возврат javobida demand bog'lanishi bor.
+
+    MoySklad qator summasini tiyingacha yaxlitlaydi — bu yerda pastga
+    (eng og'ir holat: hujjat summasi qaytarilgan puldan kam chiqadi).
+    """
+
+    def __init__(self, *, price, product=MILK_ID, discount=0, **kw):
+        super().__init__(**kw)
+        self.price = price
+        self.product = product
+        self.discount = discount
+
+    def get(self, path, **params):
+        if path == f"entity/demand/{DEMAND_ID}/positions":
+            self.gets.append((path, params))
+            return {"rows": [{"assortment": _ref("product", self.product), "quantity": 2,
+                              "price": self.price, "discount": self.discount}]}
+        return super().get(path, **params)
+
+    def post(self, path, payload):
+        doc = super().post(path, payload)
+        if path == "entity/salesreturn":
+            from decimal import ROUND_FLOOR
+            doc["sum"] = int(sum(
+                (Decimal(str(p["price"])) * Decimal(str(p["quantity"]))).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+                for p in payload["positions"]
+            ))
+            if "demand" in payload:
+                doc["demand"] = payload["demand"]
+        return doc
+
+
+class OriginPriceTest(TestCase):
+    setUp = ReturnTest.setUp
+
+    def make_return(self, refund=1_590_000, linked=True):
+        origin = Sale.objects.create(
+            shift=self.shift, kind=Sale.SALE, number=1, created_at=timezone.now(),
+            gross_total=3_179_999, net_total=3_179_999,
+            ms_demand_id=DEMAND_ID if linked else None,
+        )
+        o_item = SaleItem.objects.create(
+            sale=origin, position=1, name="Sut", quantity=Decimal("2.000"),
+            price=1_590_000, total=3_179_999, ms_product_id=MILK_ID,
+        )
+        ret = Sale.objects.create(
+            shift=self.shift, kind=Sale.RETURN, number=2, created_at=timezone.now(),
+            gross_total=refund, net_total=refund, origin=origin,
+        )
+        SaleItem.objects.create(
+            sale=ret, position=1, name="Sut", quantity=Decimal("1.000"), origin_item=o_item,
+            price=1_590_000, total=refund, ms_product_id=MILK_ID,
+        )
+        Payment.objects.create(sale=ret, method=self.cash, amount=refund)
+        return ret
+
+    def test_asl_narx_olinadi_va_pul_toliq_qaytariladi(self):
+        ret = self.make_return()
+        client = OriginPriceClient(price=1589999.5)
+        SaleWriter(client).send(ret)
+
+        pos = client.posted("salesreturn")[0]["positions"][0]
+        self.assertEqual(pos["price"], 1589999.5)
+        out = client.posted("cashout")[0]
+        self.assertEqual(out["sum"], 1_590_000)          # haqiqiy qaytarilgan pul
+        self.assertEqual(out["operations"][0]["linkedSum"], 1_589_999)  # hujjatdan oshmaydi
+        ret.refresh_from_db()
+        self.assertIsNotNone(ret.ms_demand_id)
+
+    def test_katta_farqda_narx_almashtirilmaydi(self):
+        ret = self.make_return()
+        client = OriginPriceClient(price=1_000_000)
+        SaleWriter(client).send(ret)
+        self.assertEqual(client.posted("salesreturn")[0]["positions"][0]["price"], 1_590_000.0)
+
+    def test_chegirmali_qator_ishlatilmaydi(self):
+        ret = self.make_return()
+        client = OriginPriceClient(price=1589999.5, discount=5)
+        SaleWriter(client).send(ret)
+        self.assertEqual(client.posted("salesreturn")[0]["positions"][0]["price"], 1_590_000.0)
+
+    def test_boglanmagan_qaytarish_otgruzkani_oqimaydi(self):
+        ret = self.make_return(linked=False)
+        client = OriginPriceClient(price=1589999.5)
+        SaleWriter(client).send(ret)
+        self.assertFalse([g for g in client.gets if g[0].startswith("entity/demand/")])
+        self.assertEqual(client.posted("salesreturn")[0]["positions"][0]["price"], 1_590_000.0)
+
+    def test_qatorlar_oqilmasa_avvalgidek_yoziladi(self):
+        class Broken(OriginPriceClient):
+            def get(self, path, **params):
+                if path.endswith("/positions"):
+                    raise RuntimeError("tarmoq")
+                return super().get(path, **params)
+
+        ret = self.make_return()
+        client = Broken(price=1589999.5)
+        SaleWriter(client).send(ret)
+        self.assertEqual(client.posted("salesreturn")[0]["positions"][0]["price"], 1_590_000.0)
+
+    def test_boglanmagan_hujjatda_summa_farqi_hali_ham_xato(self):
+        from .writer import SumMismatch as SM
+        ret = self.make_return(linked=False)
+        with self.assertRaises(SM):
+            SaleWriter(FakeClient())._check_sum(
+                ret, {"id": "x", "sum": ret.net_total - 1})
+
+    def test_boglangan_hujjatda_katta_farq_xato(self):
+        from .writer import SumMismatch as SM
+        ret = self.make_return()
+        with self.assertRaises(SM):
+            SaleWriter(FakeClient())._check_sum(
+                ret, {"id": "x", "sum": ret.net_total - 500, "demand": _ref("demand", DEMAND_ID)})
+
+
+class DiagnosisPriceTest(TestCase):
+    """Tashxis narx farqini ham ko'rsatadi."""
+
+    setUp = ReturnTest.setUp
+    make_sale = ReturnTest.make_sale
+    make_return = ReturnMismatchTest.make_return
+
+    def test_narx_farqi_yoziladi(self):
+        from .writer import ReturnMismatch
+
+        class PricedMismatch(MismatchClient):
+            def get(self, path, **params):
+                if path == f"entity/demand/{DEMAND_ID}/positions":
+                    return {"rows": [{"assortment": _ref("product", MILK_ID), "quantity": 1,
+                                      "price": 1_000_000, "discount": 0}]}
+                return super().get(path, **params)
+
+        ret = self.make_return()
+        with self.assertRaises(ReturnMismatch) as cm:
+            SaleWriter(PricedMismatch()).send(ret)
+        self.assertIn("narx farq qiladi", str(cm.exception))
+        self.assertIn("1000000", str(cm.exception))

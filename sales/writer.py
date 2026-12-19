@@ -123,6 +123,11 @@ def _is_return_mismatch(e: BaseException | None) -> bool:
     return "соответствует" in str(e)
 
 
+#: Bog'langan qaytarishda asl narx olinganda qator summasi shuncha tiyingacha
+#: (1 so'm) farq qilishi mumkin — bu faqat tiyin bo'laklarini yaxlitlash.
+RETURN_PRICE_TOLERANCE = 100
+
+
 def _href_id(ref: dict | None) -> str:
     href = ((ref or {}).get("meta") or {}).get("href") or ""
     return href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
@@ -294,8 +299,16 @@ class SaleWriter:
         salesreturn = self._write_salesreturn(sale)
         self._check_sum(sale, salesreturn)
 
+        # Asl narx bilan yozilgan Возврат summasi qaytarilgan puldan tiyin
+        # bo'lagiga kam bo'lishi mumkin: bog'lanadigan summa hujjatdan oshmasin.
+        doc_sum = salesreturn.get("sum")
+        left = doc_sum if isinstance(doc_sum, int) and doc_sum < sale.net_total else None
         for payment in sale.payments.select_related("method"):
-            self._write_refund(sale, payment, salesreturn)
+            linked = None
+            if left is not None:
+                linked = max(0, min(payment.amount, left))
+                left -= linked
+            self._write_refund(sale, payment, salesreturn, linked_sum=linked)
         return salesreturn
 
     def _save_doc_ref(self, sale: Sale, doc: dict) -> None:
@@ -442,8 +455,61 @@ class SaleWriter:
         # Asl savdoga bog'lanish (agar u MoySklad'ga yozilgan bo'lsa)
         if sale.origin_id and sale.origin and sale.origin.ms_demand_id:
             payload["demand"] = meta("demand", sale.origin.ms_demand_id)
+            if not self.dry_run:
+                self._use_origin_prices(sale, payload)
 
         return payload
+
+    def _use_origin_prices(self, sale: Sale, payload: dict) -> None:
+        """Bog'langan qaytarishda narxni asl Отгрузка qatoridan oladi.
+
+        MoySklad bog'langan Возврат qatorini asl Отгрузка qatoriga tovar va
+        NARX bo'yicha solishtiradi. Bizning narx = qaytariladigan pul / miqdor;
+        asl chekda ball yoki chegirma qatorlarga bo'lingan bo'lsa, yoki qisman
+        qaytarishda, u asl narxdan tiyinning bir qismiga farq qiladi va
+        MoySklad 412/3007 bilan rad etadi (2026-12-19, LACTEL sut).
+
+        Faqat farq qator summasida RETURN_PRICE_TOLERANCE tiyindan oshmasa
+        almashtiriladi; katta farq (boshqa narx) — o'zgarishsiz qoladi va
+        MoySklad rad etsa, «Menejer tekshirsin» bilan to'xtaydi. Pul
+        hujjatlari (chiqim) baribir haqiqiy qaytarilgan summa bilan yoziladi.
+        """
+        try:
+            rows = (self.client.get(
+                f"entity/demand/{sale.origin.ms_demand_id}/positions", limit=1000
+            ) or {}).get("rows") or []
+        except Exception as e:  # noqa: BLE001 — o'qilmasa avvalgidek yozamiz
+            logger.warning("Asl Отгрузка qatorlari o'qilmadi (qaytarish #%s): %s", sale.number, e)
+            return
+        by_product: dict[str, list[Decimal]] = {}
+        for row in rows:
+            if row.get("discount") or row.get("price") is None:
+                continue
+            by_product.setdefault(_href_id(row.get("assortment")), []).append(
+                Decimal(str(row["price"]))
+            )
+        for pos, item in zip(payload["positions"], sale.items.all()):
+            prices = by_product.get(str(item.ms_product_id or ""))
+            if not prices:
+                continue
+            qty = Decimal(str(pos["quantity"]))
+            ours = Decimal(str(pos["price"]))
+            best = min(prices, key=lambda p: abs(p - ours))
+            if best == ours:
+                continue
+            new_sum = (best * qty).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            old_sum = (ours * qty).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            if abs(new_sum - old_sum) > RETURN_PRICE_TOLERANCE:
+                logger.warning(
+                    "Qaytarish #%s «%s»: asl narx %s, bizniki %s — farq katta, almashtirilmadi",
+                    sale.number, item.name, best, ours,
+                )
+                continue
+            logger.info(
+                "Qaytarish #%s «%s»: narx asl Отгрузка'dagidek %s (bizniki %s)",
+                sale.number, item.name, best, ours,
+            )
+            pos["price"] = float(best)
 
     def _return_mismatch_text(self, sale: Sale, error: MoySkladError) -> str:
         """Asl Отгрузка'ni o'qib (faqat o'qish), nima mos emasligini yozadi.
@@ -469,9 +535,12 @@ class SaleWriter:
         demand = self.client.get(f"entity/demand/{demand_id}") or {}
         rows = (self.client.get(f"entity/demand/{demand_id}/positions", limit=1000) or {}).get("rows") or []
         sold: dict[str, Decimal] = {}
+        sold_prices: dict[str, list] = {}
         for row in rows:
             key = _href_id(row.get("assortment"))
             sold[key] = sold.get(key, Decimal(0)) + _qty(row.get("quantity"))
+            if row.get("price") is not None:
+                sold_prices.setdefault(key, []).append(row.get("price"))
 
         returned: dict[str, Decimal] = {}
         others = []
@@ -503,14 +572,25 @@ class SaleWriter:
                     f"{returned.get(key, Decimal(0))}, qolgani {max(left, Decimal(0))}, "
                     f"endi {qty} qaytarilmoqchi."
                 )
+            elif key in sold_prices:
+                amount = item.total
+                ours = position_price(amount, Decimal(item.quantity)) if Decimal(item.quantity) > 0 else None
+                if ours is not None and all(Decimal(str(p)) != Decimal(str(ours)) for p in sold_prices[key]):
+                    asl = ", ".join(str(p) for p in sold_prices[key][:3])
+                    out.append(f"«{item.name}»: narx farq qiladi — asl Отгрузка'da {asl}, qaytarishda {ours} (tiyin).")
         if others:
             out.append("Shu Отгрузка'ga bog'langan qaytarishlar: " + ", ".join(others[:5]) + ".")
         if len(out) == 1:
             out.append("Tovar va miqdor yetarli ko'rinadi; narx farq qilishi mumkin.")
         return out
 
-    def _write_refund(self, sale: Sale, payment: Payment, doc: dict) -> None:
-        """Pulni qaytaradi: naqd → cashout, karta → paymentout."""
+    def _write_refund(self, sale: Sale, payment: Payment, doc: dict,
+                      linked_sum: int | None = None) -> None:
+        """Pulni qaytaradi: naqd → cashout, karta → paymentout.
+
+        `linked_sum` — Возврат'ga bog'lanadigan qism (odatda to'lovning o'zi;
+        hujjat summasi kamroq bo'lsa, undan oshmaydi). Chiqim summasi
+        har doim haqiqiy qaytarilgan pul."""
         if payment.ms_payment_id:
             return
 
@@ -529,7 +609,7 @@ class SaleWriter:
             "operations": [
                 {
                     "meta": meta("salesreturn", doc["id"])["meta"],
-                    "linkedSum": payment.amount,
+                    "linkedSum": payment.amount if linked_sum is None else linked_sum,
                 }
             ],
             "description": receipt_description(sale),
@@ -799,6 +879,16 @@ class SaleWriter:
             if repaired is not None:
                 demand.update(repaired)
                 got = demand.get("sum")
+        if (got != expected and sale.kind == Sale.RETURN and demand.get("demand")
+                and abs(got - expected) <= RETURN_PRICE_TOLERANCE * max(1, len(list(sale.items.all())))):
+            # Bog'langan qaytarish asl Отгрузка narxi bilan yozilgan: hujjat
+            # summasi tiyin bo'laklari qadar farq qiladi. Pul hujjati haqiqiy
+            # qaytarilgan summa bilan yoziladi.
+            logger.info(
+                "Qaytarish #%s: Возврат summasi %s, qaytarilgan pul %s (asl narx yaxlitlashi)",
+                sale.number, got, expected,
+            )
+            return
         if got != expected:
             raise SumMismatch(
                 f"MoySklad summani boshqacha hisobladi: {got} tiyin, "
