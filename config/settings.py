@@ -165,6 +165,10 @@ USE_TZ = True
 # va bu o'zgaruvchi kerak bo'lmaydi.
 MOYSKLAD_TOKEN = env("MOYSKLAD_TOKEN")
 
+# «Sevimli Go» ilova serveri: ro'yxatdan o'tgan mijoz ma'lumoti faqat shu manzildan
+# olinadi (api/ilova.py). Kalit kerak emas; bo'sh qiymat — ilova ulanishi o'chiq.
+ILOVA_URL = env("ILOVA_URL", "https://ilova-production.up.railway.app").strip().rstrip("/")
+
 # Sevimli HR — tovarovedlar KPI'si uchun davomat (FAQAT O'QISH API).
 # Odatda kalit panelda kiritiladi (Tovarovedlar → Bog'lash); bu o'zgaruvchi
 # ixtiyoriy va berilsa ustun. Kalit bo'lmasa HR'ga so'rov yuborilmaydi.
