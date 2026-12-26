@@ -86,6 +86,7 @@ o'zi (~400 MB) repo'ga tushmasligi kerak.
 | `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` | Domenlar (vergul bilan) |
 | `DATABASE_URL` | PostgreSQL (Railway o'zi to'ldiradi) |
 | `MOYSKLAD_TOKEN` | **Alohida** integratsiya foydalanuvchisining tokeni (pastdagi ogohlantirish) |
+| `ILOVA_URL` | «Sevimli Go» ilova serveri: ro'yxatdan o'tgan mijoz kassada o'zi ochiladi (ixtiyoriy, standarti bor; bo'sh — o'chiq) |
 | `MOYSKLAD_TZ` | MoySklad hisobining vaqt zonasi (standart `Europe/Moscow`) — hujjat vaqti shunga o'giriladi, aks holda Отгрузка kelajakka tushib qoldiq kamaymaydi |
 | `MOYSKLAD_RETAIL_CUSTOMER_ID` | «Розничный покупатель» ID; bo'sh bo'lsa server o'zi topadi/yaratadi |
 | `MOYSKLAD_EXPENSE_ITEM_ID` | Qaytarishda pul chiqimi uchun xarajat moddasi; bo'sh bo'lsa «Возврат» deganini o'zi topadi |
